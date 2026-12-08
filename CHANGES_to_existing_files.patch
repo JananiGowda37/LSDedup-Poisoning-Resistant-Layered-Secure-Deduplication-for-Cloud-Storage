@@ -1,0 +1,1259 @@
+--- a/client/convergent_encryption.py
++++ b/client/convergent_encryption.py
+@@ -1,4 +1,5 @@
+ import hashlib
++import hmac
+ from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+ 
+ 
+@@ -10,6 +11,19 @@
+     return hashlib.sha256(data).digest()
+ 
+ 
++def lc_object_id_from_key(key):
++    """
++    Server-visible id of an LCFile: SHA-256("LSDedup-LCID" || key).
++    Unlike the old id (= SHA-256(data) = the AES key) it cannot be used to decrypt.
++    """
++    return hashlib.sha256(b"LSDedup-LCID" + key).hexdigest()
++
++
++def lc_object_id(data):
++    """LC object id for this content (deterministic, so identical files still deduplicate)."""
++    return lc_object_id_from_key(derive_key(data))
++
++
+ def encrypt_lcfile(data):
+     """
+     Encrypt an LCFile using a deterministic key.
+@@ -36,10 +50,84 @@
+ 
+     return ciphertext
+ 
++# ---------------------------------------------------------------------------
++# LSDedup+ : Authenticated Convergent Encryption (ACE)
++#
++# Deterministic, SIV-style encrypt-then-MAC. The master key is the same
++# content-derived key as the legacy scheme (derive_key), so the existing
++# file tag / physical id (= SHA-256 of the plaintext) is unchanged.
++#
++#   blob = MAGIC || iv(16) || AES-256-CTR(ct) || HMAC-SHA256 tag(32)
++#
++# * iv is a synthetic IV = HMAC(mac_key, data)  -> deterministic, so identical
++#   plaintexts still give identical ciphertexts (deduplication preserved).
++# * the MAC covers iv||ct  -> any tampering is detected before decryption.
++# * after decryption the key is re-derived from the recovered plaintext and
++#   compared -> the blob must be THE canonical encryption of the file.
++# ---------------------------------------------------------------------------
++ACE_MAGIC = b"ACE1"
++_ACE_MAC_LEN = 32
++
++
++def _ace_subkeys(master_key):
++    enc_key = hmac.new(master_key, b"LSDedup+:enc", hashlib.sha256).digest()
++    mac_key = hmac.new(master_key, b"LSDedup+:mac", hashlib.sha256).digest()
++    return enc_key, mac_key
++
++
++def encrypt_lcfile_ace(data):
++    """Deterministic authenticated convergent encryption of an LCFile."""
++    master = derive_key(data)
++    enc_key, mac_key = _ace_subkeys(master)
++    iv = hmac.new(mac_key, b"siv" + data, hashlib.sha256).digest()[:16]
++    encryptor = Cipher(algorithms.AES(enc_key), modes.CTR(iv)).encryptor()
++    ct = encryptor.update(data) + encryptor.finalize()
++    tag = hmac.new(mac_key, iv + ct, hashlib.sha256).digest()
++    return ACE_MAGIC + iv + ct + tag
++
++
++def is_ace_blob(blob):
++    return blob[:4] == ACE_MAGIC
++
++
++def decrypt_lcfile_ace(tag_hex, blob):
++    """
++    Verify and decrypt an ACE blob. Raises ValueError on any integrity failure.
++    """
++    master = bytes.fromhex(tag_hex)
++    if len(blob) < 4 + 16 + _ACE_MAC_LEN or not is_ace_blob(blob):
++        raise ValueError("Not a valid ACE blob")
++    iv = blob[4:20]
++    ct = blob[20:-_ACE_MAC_LEN]
++    tag = blob[-_ACE_MAC_LEN:]
++    enc_key, mac_key = _ace_subkeys(master)
++    expected = hmac.new(mac_key, iv + ct, hashlib.sha256).digest()
++    if not hmac.compare_digest(tag, expected):
++        raise ValueError("LCFile integrity check failed (MAC mismatch)")
++    decryptor = Cipher(algorithms.AES(enc_key), modes.CTR(iv)).decryptor()
++    data = decryptor.update(ct) + decryptor.finalize()
++    if derive_key(data) != master:
++        raise ValueError("LCFile key/content mismatch")
++    return data
++
++
++def verify_lcfile_canonical(blob, plaintext):
++    """
++    Owner-side check used by LSDedup+ validation: is `blob` exactly the
++    deterministic ACE encryption of `plaintext`?
++    """
++    return hmac.compare_digest(blob, encrypt_lcfile_ace(plaintext))
++
++
+ def decrypt_lcfile(tag_hex, ciphertext):
+     """
+     Decrypt an LCFile using the tag (which is the hex representation of the deterministic key).
++    ACE blobs (LSDedup+) are verified and decrypted; legacy AES-CBC blobs keep
++    their original behaviour.
+     """
++    if is_ace_blob(ciphertext):
++        return decrypt_lcfile_ace(tag_hex, ciphertext)
++
+     key = bytes.fromhex(tag_hex)
+     iv = hashlib.sha256(b"LSDedup-IV" + key).digest()[:16]
+ 
+--- a/server/database.py
++++ b/server/database.py
+@@ -1,283 +1,336 @@
+-import sqlite3
+-import os
+-
+-BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+-DATABASE = os.path.join(BASE_DIR, "database", "lsdedup.db")
+-
+-
+-def connect():
+-    """Connect to the LSDedup SQLite database."""
+-    return sqlite3.connect(DATABASE)
+-
+-
+-def initialize_database():
+-    """Create the files and owners tables."""
+-
+-    connection = connect()
+-    cursor = connection.cursor()
+-
+-    cursor.execute("""
+-        CREATE TABLE IF NOT EXISTS files (
+-            file_tag TEXT PRIMARY KEY,
+-            confidentiality_level TEXT NOT NULL,
+-            storage_path TEXT NOT NULL
+-        )
+-    """)
+-
+-    cursor.execute("""
+-        CREATE TABLE IF NOT EXISTS owners (
+-            file_tag TEXT,
+-            user_id TEXT,
+-            PRIMARY KEY (file_tag, user_id),
+-            FOREIGN KEY (file_tag) REFERENCES files(file_tag)
+-        )
+-    """)
+-
+-    cursor.execute("""
+-        CREATE TABLE IF NOT EXISTS scfile_keys (
+-            file_tag TEXT PRIMARY KEY,
+-            user_id TEXT,
+-            encryption_key BLOB,
+-            nonce BLOB,
+-            auth_tag BLOB,
+-            FOREIGN KEY (file_tag) REFERENCES files(file_tag)
+-        )
+-    """)
+-
+-    cursor.execute("""
+-        CREATE TABLE IF NOT EXISTS lsdedup_index (
+-            id INTEGER PRIMARY KEY AUTOINCREMENT,
+-            short_hash TEXT,
+-            file_tag TEXT,
+-            initial_uploader TEXT,
+-            owner_count INTEGER,
+-            security_threshold INTEGER
+-        )
+-    """)
+-
+-    cursor.execute("""
+-        CREATE TABLE IF NOT EXISTS lsdedup_clv_owners (
+-            file_tag TEXT,
+-            user_id TEXT,
+-            PRIMARY KEY (file_tag, user_id)
+-        )
+-    """)
+-
+-    cursor.execute("""
+-        CREATE TABLE IF NOT EXISTS lsdedup_clv_evidence (
+-            file_tag TEXT PRIMARY KEY,
+-            threshold_signature TEXT,
+-            aggregated_proof TEXT
+-        )
+-    """)
+-
+-    cursor.execute("""
+-        CREATE TABLE IF NOT EXISTS lsdedup_pow_state (
+-            file_tag TEXT PRIMARY KEY,
+-            initial_uploader TEXT NOT NULL,
+-            theta BLOB NOT NULL
+-        )
+-    """)
+-
+-    cursor.execute("""
+-        CREATE TABLE IF NOT EXISTS lsdedup_pow_aux (
+-            file_tag TEXT NOT NULL,
+-            block_index INTEGER NOT NULL,
+-            sigma TEXT NOT NULL,
+-            PRIMARY KEY(file_tag, block_index)
+-        )
+-    """)
+-
+-    cursor.execute("""
+-        CREATE TABLE IF NOT EXISTS lsdedup_storage_lifecycle (
+-            physical_id TEXT PRIMARY KEY,
+-            logical_tag TEXT NOT NULL,
+-            storage_type TEXT NOT NULL,
+-            lifecycle_state TEXT NOT NULL,
+-            superseded_by TEXT,
+-            FOREIGN KEY (physical_id) REFERENCES files(file_tag)
+-        )
+-    """)
+-
+-    cursor.execute("""
+-        CREATE TABLE IF NOT EXISTS lsdedup_owner_storage_ref (
+-            logical_tag TEXT,
+-            user_id TEXT,
+-            active_physical_id TEXT,
+-            storage_type TEXT,
+-            PRIMARY KEY (logical_tag, user_id)
+-        )
+-    """)
+-
+-    connection.commit()
+-    connection.close()
+-
+-def clear_clv_test_data():
+-    """Helper to wipe test data from CLI and CLV tables."""
+-    connection = connect()
+-    cursor = connection.cursor()
+-    cursor.execute("DELETE FROM lsdedup_index")
+-    cursor.execute("DELETE FROM lsdedup_clv_owners")
+-    cursor.execute("DELETE FROM lsdedup_clv_evidence")
+-    cursor.execute("DELETE FROM lsdedup_pow_state")
+-    cursor.execute("DELETE FROM lsdedup_pow_aux")
+-    cursor.execute("DELETE FROM lsdedup_storage_lifecycle")
+-    cursor.execute("DELETE FROM lsdedup_owner_storage_ref")
+-    connection.commit()
+-    connection.close()
+-
+-
+-def file_exists(file_tag):
+-    """Check whether a file is already registered."""
+-
+-    connection = connect()
+-    cursor = connection.cursor()
+-
+-    cursor.execute(
+-        "SELECT file_tag FROM files WHERE file_tag = ?",
+-        (file_tag,)
+-    )
+-
+-    result = cursor.fetchone()
+-
+-    connection.close()
+-
+-    return result is not None
+-
+-
+-def add_file(file_tag, confidentiality_level, storage_path):
+-    """Register a new file in the database."""
+-
+-    connection = connect()
+-    cursor = connection.cursor()
+-
+-    cursor.execute(
+-        """
+-        INSERT INTO files
+-        (file_tag, confidentiality_level, storage_path)
+-        VALUES (?, ?, ?)
+-        """,
+-        (file_tag, confidentiality_level, storage_path)
+-    )
+-
+-    connection.commit()
+-    connection.close()
+-
+-
+-def add_owner(file_tag, user_id):
+-    """Add a user as an owner of a file."""
+-
+-    connection = connect()
+-    cursor = connection.cursor()
+-
+-    cursor.execute(
+-        """
+-        INSERT OR IGNORE INTO owners
+-        (file_tag, user_id)
+-        VALUES (?, ?)
+-        """,
+-        (file_tag, user_id)
+-    )
+-
+-    connection.commit()
+-    connection.close()
+-
+-
+-def get_owners(file_tag):
+-    """Return all owners of a file."""
+-
+-    connection = connect()
+-    cursor = connection.cursor()
+-
+-    cursor.execute(
+-        "SELECT user_id FROM owners WHERE file_tag = ?",
+-        (file_tag,)
+-    )
+-
+-    results = cursor.fetchall()
+-
+-    connection.close()
+-
+-    return [row[0] for row in results]
+-
+-
+-def get_owner_count(file_tag):
+-    """Return the number of owners of a file."""
+-
+-    return len(get_owners(file_tag))
+-
+-
+-def add_scfile_key(file_tag, user_id, encryption_key, nonce, auth_tag):
+-    """Store the prototype key material for an SCFile."""
+-
+-    connection = connect()
+-    cursor = connection.cursor()
+-
+-    cursor.execute(
+-        """
+-        INSERT INTO scfile_keys
+-        (file_tag, user_id, encryption_key, nonce, auth_tag)
+-        VALUES (?, ?, ?, ?, ?)
+-        """,
+-        (file_tag, user_id, encryption_key, nonce, auth_tag)
+-    )
+-
+-    connection.commit()
+-    connection.close()
+-
+-
+-def get_scfile_key(file_tag, user_id):
+-    """Retrieve the prototype key material for an SCFile, if requested by the owner."""
+-
+-    connection = connect()
+-    cursor = connection.cursor()
+-
+-    cursor.execute(
+-        """
+-        SELECT encryption_key, nonce, auth_tag 
+-        FROM scfile_keys 
+-        WHERE file_tag = ? AND user_id = ?
+-        """,
+-        (file_tag, user_id)
+-    )
+-
+-    result = cursor.fetchone()
+-
+-    connection.close()
+-    return result
+-
+-
+-def add_cli_index(short_hash, file_tag, initial_uploader, owner_count, security_threshold):
+-    connection = connect()
+-    cursor = connection.cursor()
+-    cursor.execute(
+-        """
+-        INSERT INTO lsdedup_index
+-        (short_hash, file_tag, initial_uploader, owner_count, security_threshold)
+-        VALUES (?, ?, ?, ?, ?)
+-        """,
+-        (short_hash, file_tag, initial_uploader, owner_count, security_threshold)
+-    )
+-    connection.commit()
+-    connection.close()
+-
+-
+-def get_cli_candidates(short_hash):
+-    connection = connect()
+-    cursor = connection.cursor()
+-    cursor.execute(
+-        """
+-        SELECT file_tag, initial_uploader, owner_count, security_threshold
+-        FROM lsdedup_index
+-        WHERE short_hash = ?
+-        """,
+-        (short_hash,)
+-    )
+-    results = cursor.fetchall()
+-    connection.close()
+-    return results
+-
+-
+-if __name__ == "__main__":
+-    initialize_database()
++import sqlite3
++import os
++
++BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
++DATABASE = os.path.join(BASE_DIR, "database", "lsdedup.db")
++
++
++def connect():
++    """Connect to the LSDedup SQLite database."""
++    return sqlite3.connect(DATABASE)
++
++
++def initialize_database():
++    """Create the files and owners tables."""
++
++    connection = connect()
++    cursor = connection.cursor()
++
++    cursor.execute("""
++        CREATE TABLE IF NOT EXISTS files (
++            file_tag TEXT PRIMARY KEY,
++            confidentiality_level TEXT NOT NULL,
++            storage_path TEXT NOT NULL
++        )
++    """)
++
++    cursor.execute("""
++        CREATE TABLE IF NOT EXISTS owners (
++            file_tag TEXT,
++            user_id TEXT,
++            PRIMARY KEY (file_tag, user_id),
++            FOREIGN KEY (file_tag) REFERENCES files(file_tag)
++        )
++    """)
++
++    cursor.execute("""
++        CREATE TABLE IF NOT EXISTS scfile_keys (
++            file_tag TEXT PRIMARY KEY,
++            user_id TEXT,
++            encryption_key BLOB,
++            nonce BLOB,
++            auth_tag BLOB,
++            FOREIGN KEY (file_tag) REFERENCES files(file_tag)
++        )
++    """)
++
++    cursor.execute("""
++        CREATE TABLE IF NOT EXISTS lsdedup_index (
++            id INTEGER PRIMARY KEY AUTOINCREMENT,
++            short_hash TEXT,
++            file_tag TEXT,
++            initial_uploader TEXT,
++            owner_count INTEGER,
++            security_threshold INTEGER
++        )
++    """)
++
++    cursor.execute("""
++        CREATE TABLE IF NOT EXISTS lsdedup_clv_owners (
++            file_tag TEXT,
++            user_id TEXT,
++            PRIMARY KEY (file_tag, user_id)
++        )
++    """)
++
++    cursor.execute("""
++        CREATE TABLE IF NOT EXISTS lsdedup_clv_evidence (
++            file_tag TEXT PRIMARY KEY,
++            threshold_signature TEXT,
++            aggregated_proof TEXT
++        )
++    """)
++
++    cursor.execute("""
++        CREATE TABLE IF NOT EXISTS lsdedup_pow_state (
++            file_tag TEXT PRIMARY KEY,
++            initial_uploader TEXT NOT NULL,
++            theta BLOB NOT NULL
++        )
++    """)
++
++    cursor.execute("""
++        CREATE TABLE IF NOT EXISTS lsdedup_pow_aux (
++            file_tag TEXT NOT NULL,
++            block_index INTEGER NOT NULL,
++            sigma TEXT NOT NULL,
++            PRIMARY KEY(file_tag, block_index)
++        )
++    """)
++
++    cursor.execute("""
++        CREATE TABLE IF NOT EXISTS lsdedup_storage_lifecycle (
++            physical_id TEXT PRIMARY KEY,
++            logical_tag TEXT NOT NULL,
++            storage_type TEXT NOT NULL,
++            lifecycle_state TEXT NOT NULL,
++            superseded_by TEXT,
++            FOREIGN KEY (physical_id) REFERENCES files(file_tag)
++        )
++    """)
++
++    cursor.execute("""
++        CREATE TABLE IF NOT EXISTS lsdedup_owner_storage_ref (
++            logical_tag TEXT,
++            user_id TEXT,
++            active_physical_id TEXT,
++            storage_type TEXT,
++            PRIMARY KEY (logical_tag, user_id)
++        )
++    """)
++
++    # ---- LSDedup+ (deferred-deletion validation of the SC -> LC transition) ----
++    cursor.execute("""
++        CREATE TABLE IF NOT EXISTS lsdedup_lc_pending (
++            id INTEGER PRIMARY KEY AUTOINCREMENT,
++            logical_tag TEXT NOT NULL,
++            physical_id TEXT NOT NULL,
++            uploader TEXT NOT NULL,
++            status TEXT NOT NULL,          -- PENDING | PROMOTED | REJECTED | EXPIRED
++            quorum INTEGER NOT NULL,
++            created_at REAL
++        )
++    """)
++
++    # databases created before the timeout feature lack created_at: add it in place
++    existing_cols = [r[1] for r in cursor.execute("PRAGMA table_info(lsdedup_lc_pending)")]
++    if "created_at" not in existing_cols:
++        cursor.execute("ALTER TABLE lsdedup_lc_pending ADD COLUMN created_at REAL")
++
++    cursor.execute("""
++        CREATE TABLE IF NOT EXISTS lsdedup_lc_votes (
++            pending_id INTEGER NOT NULL,
++            validator TEXT NOT NULL,
++            verdict TEXT NOT NULL,         -- ACCEPT | REJECT
++            PRIMARY KEY (pending_id, validator)
++        )
++    """)
++
++    cursor.execute("""
++        CREATE TABLE IF NOT EXISTS lsdedup_flagged_users (
++            user_id TEXT PRIMARY KEY,
++            logical_tag TEXT,
++            reason TEXT
++        )
++    """)
++
++    connection.commit()
++    connection.close()
++
++LSDEDUP_PLUS_TABLES = [
++    "lsdedup_lc_pending", "lsdedup_lc_votes", "lsdedup_flagged_users"
++]
++
++
++def clear_plus_test_data():
++    """Helper to wipe LSDedup+ validation state."""
++    connection = connect()
++    cursor = connection.cursor()
++    for table in LSDEDUP_PLUS_TABLES:
++        try:
++            cursor.execute(f"DELETE FROM {table}")
++        except Exception:
++            pass
++    connection.commit()
++    connection.close()
++
++
++def clear_clv_test_data():
++    """Helper to wipe test data from CLI and CLV tables."""
++    connection = connect()
++    cursor = connection.cursor()
++    cursor.execute("DELETE FROM lsdedup_index")
++    cursor.execute("DELETE FROM lsdedup_clv_owners")
++    cursor.execute("DELETE FROM lsdedup_clv_evidence")
++    cursor.execute("DELETE FROM lsdedup_pow_state")
++    cursor.execute("DELETE FROM lsdedup_pow_aux")
++    cursor.execute("DELETE FROM lsdedup_storage_lifecycle")
++    cursor.execute("DELETE FROM lsdedup_owner_storage_ref")
++    connection.commit()
++    connection.close()
++
++
++def file_exists(file_tag):
++    """Check whether a file is already registered."""
++
++    connection = connect()
++    cursor = connection.cursor()
++
++    cursor.execute(
++        "SELECT file_tag FROM files WHERE file_tag = ?",
++        (file_tag,)
++    )
++
++    result = cursor.fetchone()
++
++    connection.close()
++
++    return result is not None
++
++
++def add_file(file_tag, confidentiality_level, storage_path):
++    """Register a new file in the database."""
++
++    connection = connect()
++    cursor = connection.cursor()
++
++    cursor.execute(
++        """
++        INSERT INTO files
++        (file_tag, confidentiality_level, storage_path)
++        VALUES (?, ?, ?)
++        """,
++        (file_tag, confidentiality_level, storage_path)
++    )
++
++    connection.commit()
++    connection.close()
++
++
++def add_owner(file_tag, user_id):
++    """Add a user as an owner of a file."""
++
++    connection = connect()
++    cursor = connection.cursor()
++
++    cursor.execute(
++        """
++        INSERT OR IGNORE INTO owners
++        (file_tag, user_id)
++        VALUES (?, ?)
++        """,
++        (file_tag, user_id)
++    )
++
++    connection.commit()
++    connection.close()
++
++
++def get_owners(file_tag):
++    """Return all owners of a file."""
++
++    connection = connect()
++    cursor = connection.cursor()
++
++    cursor.execute(
++        "SELECT user_id FROM owners WHERE file_tag = ?",
++        (file_tag,)
++    )
++
++    results = cursor.fetchall()
++
++    connection.close()
++
++    return [row[0] for row in results]
++
++
++def get_owner_count(file_tag):
++    """Return the number of owners of a file."""
++
++    return len(get_owners(file_tag))
++
++
++def add_scfile_key(file_tag, user_id, encryption_key, nonce, auth_tag):
++    """Store the prototype key material for an SCFile."""
++
++    connection = connect()
++    cursor = connection.cursor()
++
++    cursor.execute(
++        """
++        INSERT INTO scfile_keys
++        (file_tag, user_id, encryption_key, nonce, auth_tag)
++        VALUES (?, ?, ?, ?, ?)
++        """,
++        (file_tag, user_id, encryption_key, nonce, auth_tag)
++    )
++
++    connection.commit()
++    connection.close()
++
++
++def get_scfile_key(file_tag, user_id):
++    """Retrieve the prototype key material for an SCFile, if requested by the owner."""
++
++    connection = connect()
++    cursor = connection.cursor()
++
++    cursor.execute(
++        """
++        SELECT encryption_key, nonce, auth_tag 
++        FROM scfile_keys 
++        WHERE file_tag = ? AND user_id = ?
++        """,
++        (file_tag, user_id)
++    )
++
++    result = cursor.fetchone()
++
++    connection.close()
++    return result
++
++
++def add_cli_index(short_hash, file_tag, initial_uploader, owner_count, security_threshold):
++    connection = connect()
++    cursor = connection.cursor()
++    cursor.execute(
++        """
++        INSERT INTO lsdedup_index
++        (short_hash, file_tag, initial_uploader, owner_count, security_threshold)
++        VALUES (?, ?, ?, ?, ?)
++        """,
++        (short_hash, file_tag, initial_uploader, owner_count, security_threshold)
++    )
++    connection.commit()
++    connection.close()
++
++
++def get_cli_candidates(short_hash):
++    connection = connect()
++    cursor = connection.cursor()
++    cursor.execute(
++        """
++        SELECT file_tag, initial_uploader, owner_count, security_threshold
++        FROM lsdedup_index
++        WHERE short_hash = ?
++        """,
++        (short_hash,)
++    )
++    results = cursor.fetchall()
++    connection.close()
++    return results
++
++
++if __name__ == "__main__":
++    initialize_database()
+     print("LSDedup database initialized successfully.")
+\ No newline at end of file
+--- a/server/lifecycle.py
++++ b/server/lifecycle.py
+@@ -12,6 +12,7 @@
+     ACTIVE = "ACTIVE"
+     SUPERSEDED = "SUPERSEDED"
+     PRUNED = "PRUNED"
++    PENDING = "PENDING"  # LSDedup+: LC object stored but not yet validated
+ 
+ def migrate_owners_to_lc(logical_tag, lc_tag):
+     """
+@@ -72,9 +73,11 @@
+     finally:
+         conn.close()
+ 
+-def record_physical_object(physical_id, logical_tag, storage_type, cursor):
++def record_physical_object(physical_id, logical_tag, storage_type, cursor,
++                           state=LifecycleState.ACTIVE):
+     """
+     Called during upload to record a new physical object in the lifecycle table.
++    `state` defaults to ACTIVE; LSDedup+ records unvalidated LC objects as PENDING.
+     """
+     cursor.execute(
+         """
+@@ -82,7 +85,7 @@
+         (physical_id, logical_tag, storage_type, lifecycle_state, superseded_by)
+         VALUES (?, ?, ?, ?, ?)
+         """,
+-        (physical_id, logical_tag, storage_type, LifecycleState.ACTIVE, None)
++        (physical_id, logical_tag, storage_type, state, None)
+     )
+ 
+ def mark_sc_cleanup_eligible(logical_tag, lc_physical_id, cursor):
+--- a/server/lsdedup_workflow.py
++++ b/server/lsdedup_workflow.py
+@@ -15,11 +15,13 @@
+ from server.cli import compute_CC_blocks, serialize_CC, inquire_confidential_level
+ from lsdedup_crypto import sys_params, key_manager, SymbolicElement
+ from client.encryption import encrypt_scfile
+-from client.convergent_encryption import encrypt_lcfile
++from client.convergent_encryption import encrypt_lcfile, encrypt_lcfile_ace, derive_key, lc_object_id
++from client.ce_keystore import put_key, put_sc_key
+ from client.pow import generate_pow_auxiliary_data, generate_ownership_proof
+ from client.clv import generate_threshold_signature, generate_outsourcing_proof, verify_confidential_level
+ from server.pow import generate_pow_seed, create_pow_challenge, verify_ownership_proof
+-from server.lifecycle import record_physical_object, mark_sc_cleanup_eligible, migrate_owners_to_lc
++from server.lifecycle import record_physical_object, mark_sc_cleanup_eligible, migrate_owners_to_lc, LifecycleState
++from server.lc_validation import is_flagged, get_pending_lc, register_pending_lc
+ 
+ 
+ class LSDedupState:
+@@ -31,13 +33,29 @@
+     LC = "LC"
+ 
+ 
+-def process_lsdedup_upload(file_path, user_id, manual_sc=False, threshold=None, key_manager_instance=None):
++def process_lsdedup_upload(file_path, user_id, manual_sc=False, threshold=None, key_manager_instance=None,
++                           plus_mode=False, validation_quorum=1, lc_blob=None):
++    """
++    plus_mode        -- LSDedup+: use authenticated convergent encryption and keep the
++                        LC ciphertext PENDING (SC copies retained) until an existing
++                        owner validates it (see server/lc_validation.py).
++                        Default False = original LSDedup behaviour.
++    validation_quorum-- number of agreeing owner votes needed (plus_mode only).
++    lc_blob          -- ciphertext supplied by the client for the LCIni upload. Normally
++                        None (the honest client encrypts the file). Tests pass garbage here
++                        to model a malicious LCIni-uploader.
++    """
+     if key_manager_instance is None:
+         key_manager_instance = key_manager
+         
+     with open(file_path, "rb") as f:
+         data = f.read()
+ 
++    # CLIENT SIDE: remember this file's CE key before anything is sent. The key must
++    # exist for every user type, because an SC owner needs it after SC->LC migration.
++    # The server only ever learns lc_object_id (a one-way hash of the key).
++    put_key(user_id, lc_object_id(data), derive_key(data))
++
+     cc_blocks = compute_CC_blocks(data)
+     cc_bytes = serialize_CC(cc_blocks)
+     sh_bits = 16
+@@ -125,8 +143,7 @@
+             cursor.execute("INSERT INTO files (file_tag, confidentiality_level, storage_path) VALUES (?, ?, ?)", 
+                            (sc_id, LSDedupState.SC, storage_path))
+             cursor.execute("INSERT INTO owners (file_tag, user_id) VALUES (?, ?)", (sc_id, user_id))
+-            cursor.execute("INSERT INTO scfile_keys (file_tag, user_id, encryption_key, nonce, auth_tag) VALUES (?, ?, ?, ?, ?)",
+-                           (sc_id, user_id, key, nonce, auth_tag))
++            put_sc_key(user_id, sc_id, key, nonce, auth_tag)   # CLIENT-side: the server never sees SC keys
+             cursor.execute("INSERT INTO lsdedup_owner_storage_ref (logical_tag, user_id, active_physical_id, storage_type) VALUES (?, ?, ?, ?)",
+                            (protected_tag_str, user_id, sc_id, "SC"))
+                            
+@@ -194,8 +211,7 @@
+             cursor.execute("INSERT INTO files (file_tag, confidentiality_level, storage_path) VALUES (?, ?, ?)", 
+                            (sc_id, LSDedupState.SC, storage_path))
+             cursor.execute("INSERT INTO owners (file_tag, user_id) VALUES (?, ?)", (sc_id, user_id))
+-            cursor.execute("INSERT INTO scfile_keys (file_tag, user_id, encryption_key, nonce, auth_tag) VALUES (?, ?, ?, ?, ?)",
+-                           (sc_id, user_id, key, nonce, auth_tag))
++            put_sc_key(user_id, sc_id, key, nonce, auth_tag)   # CLIENT-side: the server never sees SC keys
+             cursor.execute("INSERT INTO lsdedup_owner_storage_ref (logical_tag, user_id, active_physical_id, storage_type) VALUES (?, ?, ?, ?)",
+                            (protected_tag_str, user_id, sc_id, "SC"))
+                            
+@@ -228,23 +244,32 @@
+                 result["success"] = False
+                 result["storage_action"] = "Duplicate owner rejected"
+                 return result
+-            
++
++            if plus_mode and is_flagged(user_id):
++                result["storage_action"] = "Uploader flagged for an invalid LC ciphertext"
++                return result
++
++            if plus_mode and state == LSDedupState.LCSUB and get_pending_lc(protected_tag_str):
++                result["storage_action"] = "LC validation pending, retry later"
++                result["lc_pending"] = True
++                return result
++
+             cursor.execute("SELECT theta FROM lsdedup_pow_state WHERE file_tag = ?", (protected_tag_str,))
+             theta = cursor.fetchone()[0]
+-            
++
+             cursor.execute("SELECT block_index, sigma FROM lsdedup_pow_aux WHERE file_tag = ?", (protected_tag_str,))
+             sigma_vals = cursor.fetchall()
+-            
++
+             challenge = create_pow_challenge(initial_uploader, theta)
+             theta_prime = challenge["theta_prime"]
+-            
++
+             proof = generate_ownership_proof(cc_blocks, theta, theta_prime, user_id, initial_uploader, key_manager_instance)
+             pow_res = verify_ownership_proof(proof, theta_prime, sigma_vals)
+-            
++
+             result["pow_valid"] = pow_res["valid"]
+             if not pow_res["valid"]:
+                 return result
+-                
++
+             if state == LSDedupState.LCINI and not manual_sc:
+                 result["clv_required"] = True
+                 cursor.execute("SELECT threshold_signature, aggregated_proof FROM lsdedup_clv_evidence WHERE file_tag = ?", (protected_tag_str,))
+@@ -277,8 +302,7 @@
+                     cursor.execute("INSERT INTO files (file_tag, confidentiality_level, storage_path) VALUES (?, ?, ?)", 
+                                    (sc_id, LSDedupState.SC, storage_path))
+                     cursor.execute("INSERT INTO owners (file_tag, user_id) VALUES (?, ?)", (sc_id, user_id))
+-                    cursor.execute("INSERT INTO scfile_keys (file_tag, user_id, encryption_key, nonce, auth_tag) VALUES (?, ?, ?, ?, ?)",
+-                                   (sc_id, user_id, key, nonce, auth_tag))
++                    put_sc_key(user_id, sc_id, key, nonce, auth_tag)   # CLIENT-side: the server never sees SC keys
+                     cursor.execute("INSERT INTO lsdedup_owner_storage_ref (logical_tag, user_id, active_physical_id, storage_type) VALUES (?, ?, ?, ?)",
+                                    (protected_tag_str, user_id, sc_id, "SC"))
+                     record_physical_object(sc_id, protected_tag_str, "SC", cursor)
+@@ -324,8 +348,7 @@
+                 cursor.execute("INSERT INTO files (file_tag, confidentiality_level, storage_path) VALUES (?, ?, ?)", 
+                                (sc_id, LSDedupState.SC, storage_path))
+                 cursor.execute("INSERT INTO owners (file_tag, user_id) VALUES (?, ?)", (sc_id, user_id))
+-                cursor.execute("INSERT INTO scfile_keys (file_tag, user_id, encryption_key, nonce, auth_tag) VALUES (?, ?, ?, ?, ?)",
+-                               (sc_id, user_id, key, nonce, auth_tag))
++                put_sc_key(user_id, sc_id, key, nonce, auth_tag)   # CLIENT-side: the server never sees SC keys
+                 cursor.execute("INSERT INTO lsdedup_owner_storage_ref (logical_tag, user_id, active_physical_id, storage_type) VALUES (?, ?, ?, ?)",
+                                (protected_tag_str, user_id, sc_id, "SC"))
+                 record_physical_object(sc_id, protected_tag_str, "SC", cursor)
+@@ -336,8 +359,8 @@
+                 return result
+ 
+             cursor.execute("BEGIN TRANSACTION")
+-            tag = hashlib.sha256(data).hexdigest()
+-            
++            tag = lc_object_id(data)    # one-way hash of the CE key (was SHA-256(data) == the key)
++
+             cursor.execute("SELECT file_tag FROM files WHERE file_tag = ?", (tag,))
+             lc_exists = cursor.fetchone() is not None
+             
+@@ -346,23 +369,36 @@
+                 result["storage_action"] = "Existing ciphertext reused"
+                 cursor.execute("INSERT OR IGNORE INTO owners (file_tag, user_id) VALUES (?, ?)", (tag, user_id))
+             else:
+-                ciphertext = encrypt_lcfile(data)
++                defer_lc = plus_mode and state == LSDedupState.LCINI and not manual_sc
++                if lc_blob is not None:
++                    ciphertext = lc_blob            # client-supplied (models a malicious uploader)
++                elif plus_mode:
++                    ciphertext = encrypt_lcfile_ace(data)
++                else:
++                    ciphertext = encrypt_lcfile(data)
+                 store_file(tag, ciphertext)
+                 storage_path = os.path.join("storage", tag + ".enc")
+-                cursor.execute("INSERT INTO files (file_tag, confidentiality_level, storage_path) VALUES (?, ?, ?)", 
++                cursor.execute("INSERT INTO files (file_tag, confidentiality_level, storage_path) VALUES (?, ?, ?)",
+                                (tag, LSDedupState.LC, storage_path))
+                 cursor.execute("INSERT INTO owners (file_tag, user_id) VALUES (?, ?)", (tag, user_id))
+                 cursor.execute("INSERT INTO lsdedup_owner_storage_ref (logical_tag, user_id, active_physical_id, storage_type) VALUES (?, ?, ?, ?)",
+                                (protected_tag_str, user_id, tag, "LC"))
+-                record_physical_object(tag, protected_tag_str, "LC", cursor)
+-                result["storage_action"] = "NEW LCFile stored"
++                if defer_lc:
++                    record_physical_object(tag, protected_tag_str, "LC", cursor,
++                                           state=LifecycleState.PENDING)
++                    register_pending_lc(protected_tag_str, tag, user_id, validation_quorum, cursor)
++                    result["lc_pending"] = True
++                    result["storage_action"] = "NEW LCFile stored (PENDING validation, SC copies retained)"
++                else:
++                    record_physical_object(tag, protected_tag_str, "LC", cursor)
++                    result["storage_action"] = "NEW LCFile stored"
+                 result["lc_duplicate_reused"] = False
+                 
+             cursor.execute("UPDATE lsdedup_index SET owner_count = owner_count + 1 WHERE file_tag = ?", (protected_tag_str,))
+                 
+             cursor.execute("COMMIT")
+             
+-            if state == LSDedupState.LCINI and not manual_sc:
++            if state == LSDedupState.LCINI and not manual_sc and not plus_mode:
+                 migration_res = migrate_owners_to_lc(protected_tag_str, tag)
+                 result["migration"] = migration_res
+             
+--- a/server/download.py
++++ b/server/download.py
+@@ -6,6 +6,7 @@
+ 
+ from encryption import decrypt_scfile
+ from convergent_encryption import decrypt_lcfile
++from ce_keystore import get_key_hex, get_sc_key
+ from database import get_scfile_key, file_exists, get_owners, connect
+ from storage import STORAGE_FOLDER
+ 
+@@ -25,10 +26,16 @@
+         active_id = object_id
+ 
+     # Find the storage type of active_id
+-    cursor.execute("SELECT storage_type FROM lsdedup_storage_lifecycle WHERE physical_id = ?", (active_id,))
++    cursor.execute("SELECT storage_type, lifecycle_state FROM lsdedup_storage_lifecycle WHERE physical_id = ?", (active_id,))
+     row = cursor.fetchone()
+     storage_type = row[0] if row else "SC" # Fallback if not found
+ 
++    # LSDedup+: an LC object that has not been validated yet is never served
++    if row and row[1] == "PENDING":
++        conn.close()
++        print("Error: LC object is pending validation.")
++        return False
++
+     # Verify authorization
+     # It could be in owners table or lsdedup_owner_storage_ref
+     authorized = False
+@@ -56,12 +63,18 @@
+ 
+     try:
+         if storage_type == "LC":
+-            plaintext = decrypt_lcfile(active_id, ciphertext)
++            # The CE key is held by the client, NOT derived from the object id.
++            key_hex = get_key_hex(user_id, active_id)
++            if not key_hex:
++                print("Error: Client has no CE key for this LCFile.")
++                return False
++            plaintext = decrypt_lcfile(key_hex, ciphertext)
+         else:
+-            key_info = get_scfile_key(object_id, user_id)
++            # SC keys are held by the client (never stored on the server)
++            key_info = get_sc_key(user_id, object_id)
+             if not key_info:
+                 # Fallback to active_id if it's SC
+-                key_info = get_scfile_key(active_id, user_id)
++                key_info = get_sc_key(user_id, active_id)
+             if not key_info:
+                 print("Error: Key information not found.")
+                 return False
+--- a/server/upload.py
++++ b/server/upload.py
+@@ -1,126 +1,132 @@
+-import os
+-import sys
+-
+-BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+-sys.path.append(os.path.join(BASE_DIR, "client"))
+-
+-from convergent_encryption import encrypt_lcfile, file_tag
+-from storage import store_file, file_exists as storage_file_exists
+-from database import (
+-    initialize_database,
+-    file_exists as database_file_exists,
+-    add_file,
+-    add_owner,
+-    add_scfile_key
+-)
+-import uuid
+-from encryption import encrypt_scfile
+-
+-
+-def upload_file(file_path, confidentiality_level, user_id):
+-
+-    # Make sure database exists
+-    initialize_database()
+-
+-    # Read file
+-    with open(file_path, "rb") as f:
+-        data = f.read()
+-
+-    # Generate file tag
+-    tag = file_tag(data)
+-
+-    print("\nFile:", os.path.basename(file_path))
+-    print("File tag:", tag)
+-    print("Confidentiality level:", confidentiality_level)
+-    print("User ID:", user_id)
+-
+-    # LCFile
+-    if confidentiality_level == "LC":
+-
+-        print("Type: LCFile")
+-        print("Encryption: Convergent Encryption")
+-
+-        # Encrypt
+-        ciphertext = encrypt_lcfile(data)
+-
+-        # Check whether file already exists in database
+-        if database_file_exists(tag):
+-
+-            print("Result: DUPLICATE LCFile")
+-            print("Action: Existing ciphertext reused")
+-
+-            # Add this user as another owner
+-            add_owner(tag, user_id)
+-
+-        else:
+-
+-            # Store encrypted file
+-            stored = store_file(tag, ciphertext)
+-
+-            if stored:
+-
+-                storage_path = os.path.join("storage", tag + ".enc")
+-
+-                # Store file metadata
+-                add_file(
+-                    tag,
+-                    "LC",
+-                    storage_path
+-                )
+-
+-                # Store first owner
+-                add_owner(tag, user_id)
+-
+-                print("Result: NEW LCFile stored")
+-
+-            else:
+-
+-                print("Storage already contains this file.")
+-
+-        return tag
+-
+-    elif confidentiality_level == "SC":
+-
+-        print("Type: SCFile")
+-        print("Encryption: AES-256-GCM")
+-
+-        # Encrypt with random key/nonce
+-        key, nonce, auth_tag, ciphertext = encrypt_scfile(data)
+-
+-        # Generate unique random ID for SCFile
+-        sc_id = uuid.uuid4().hex
+-
+-        # Store encrypted file
+-        store_file(sc_id, ciphertext)
+-
+-        storage_path = os.path.join("storage", sc_id + ".enc")
+-
+-        # Store file metadata
+-        add_file(sc_id, "SC", storage_path)
+-        
+-        # Store first owner
+-        add_owner(sc_id, user_id)
+-
+-        # Store key information
+-        add_scfile_key(sc_id, user_id, key, nonce, auth_tag)
+-
+-        print("Result: NEW SCFile stored")
+-        print("Deduplication: DISABLED for SCFile")
+-
+-        return sc_id
+-
+-    else:
+-
+-        print("Only LCFile is being tested in this step.")
+-        print("Use confidentiality level: LC")
+-
+-
+-if __name__ == "__main__":
+-
+-    print("LSDedup Upload Test")
+-
+-    upload_file(
+-        "../test_files/file_B.txt",
+-        "LC",
+-        "User2"
++import os
++import sys
++
++BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
++sys.path.append(os.path.join(BASE_DIR, "client"))
++
++from convergent_encryption import encrypt_lcfile, file_tag, lc_object_id, derive_key
++from ce_keystore import put_key, put_sc_key
++from storage import store_file, file_exists as storage_file_exists
++from database import (
++    initialize_database,
++    file_exists as database_file_exists,
++    add_file,
++    add_owner,
++    add_scfile_key
++)
++import uuid
++from encryption import encrypt_scfile
++
++
++def upload_file(file_path, confidentiality_level, user_id):
++
++    # Make sure database exists
++    initialize_database()
++
++    # Read file
++    with open(file_path, "rb") as f:
++        data = f.read()
++
++    # Generate file tag. For LCFiles the server-visible id is a one-way hash of the CE key
++    # (it used to be SHA-256(data), which is the AES key itself); the client keeps the key.
++    if confidentiality_level == "LC":
++        tag = lc_object_id(data)
++        put_key(user_id, tag, derive_key(data))
++    else:
++        tag = file_tag(data)
++
++    print("\nFile:", os.path.basename(file_path))
++    print("File tag:", tag)
++    print("Confidentiality level:", confidentiality_level)
++    print("User ID:", user_id)
++
++    # LCFile
++    if confidentiality_level == "LC":
++
++        print("Type: LCFile")
++        print("Encryption: Convergent Encryption")
++
++        # Encrypt
++        ciphertext = encrypt_lcfile(data)
++
++        # Check whether file already exists in database
++        if database_file_exists(tag):
++
++            print("Result: DUPLICATE LCFile")
++            print("Action: Existing ciphertext reused")
++
++            # Add this user as another owner
++            add_owner(tag, user_id)
++
++        else:
++
++            # Store encrypted file
++            stored = store_file(tag, ciphertext)
++
++            if stored:
++
++                storage_path = os.path.join("storage", tag + ".enc")
++
++                # Store file metadata
++                add_file(
++                    tag,
++                    "LC",
++                    storage_path
++                )
++
++                # Store first owner
++                add_owner(tag, user_id)
++
++                print("Result: NEW LCFile stored")
++
++            else:
++
++                print("Storage already contains this file.")
++
++        return tag
++
++    elif confidentiality_level == "SC":
++
++        print("Type: SCFile")
++        print("Encryption: AES-256-GCM")
++
++        # Encrypt with random key/nonce
++        key, nonce, auth_tag, ciphertext = encrypt_scfile(data)
++
++        # Generate unique random ID for SCFile
++        sc_id = uuid.uuid4().hex
++
++        # Store encrypted file
++        store_file(sc_id, ciphertext)
++
++        storage_path = os.path.join("storage", sc_id + ".enc")
++
++        # Store file metadata
++        add_file(sc_id, "SC", storage_path)
++        
++        # Store first owner
++        add_owner(sc_id, user_id)
++
++        # Store key information
++        put_sc_key(user_id, sc_id, key, nonce, auth_tag)   # client-side keystore
++
++        print("Result: NEW SCFile stored")
++        print("Deduplication: DISABLED for SCFile")
++
++        return sc_id
++
++    else:
++
++        print("Only LCFile is being tested in this step.")
++        print("Use confidentiality level: LC")
++
++
++if __name__ == "__main__":
++
++    print("LSDedup Upload Test")
++
++    upload_file(
++        "../test_files/file_B.txt",
++        "LC",
++        "User2"
+     )
+\ No newline at end of file

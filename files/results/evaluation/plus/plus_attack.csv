@@ -1,0 +1,11 @@
+mode,threshold,honest_owners,poisoned_upload_accepted,honest_owners_recovering,recovery_rate
+baseline,2,1,True,0,0.0
+plus,2,1,True,1,1.0
+baseline,3,2,True,0,0.0
+plus,3,2,True,2,1.0
+baseline,4,3,True,0,0.0
+plus,4,3,True,3,1.0
+baseline,5,4,True,0,0.0
+plus,5,4,True,4,1.0
+baseline,6,5,True,0,0.0
+plus,6,5,True,5,1.0

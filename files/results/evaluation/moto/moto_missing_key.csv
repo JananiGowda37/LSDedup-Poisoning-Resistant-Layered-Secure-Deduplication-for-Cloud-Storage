@@ -1,0 +1,2 @@
+storage,file_size_bytes,key_available_to_validator,validator_verdict,validation_ms,result
+Local Moto S3 emulator,1048576,False,,0.992,PASS

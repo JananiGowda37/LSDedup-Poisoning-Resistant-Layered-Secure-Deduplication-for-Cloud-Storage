@@ -1,0 +1,2 @@
+storage,region,file_size_bytes,uploaded_bytes,downloaded_bytes,upload_ms,download_ms,validation_ms,tampering,validator_verdict,result
+Real AWS S3,ap-southeast-2,1048576,2097204,2097204,25391.525,24037.678,19.148,One byte modified in downloaded LC ciphertext,REJECT,PASS

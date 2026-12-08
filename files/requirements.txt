@@ -1,0 +1,9 @@
+# core
+cryptography>=43
+pandas
+matplotlib
+# real pairings, fast (Linux / WSL / Google Colab / Docker only; no Windows wheel)
+mclbn256; sys_platform != "win32"
+# real pairings, portable (any OS, about 600x slower; used automatically if mclbn256 is missing)
+py_ecc
+boto3   # only for src/evaluation/cloud_bench.py (real-cloud test)

@@ -1,0 +1,8 @@
+LSDedup+ Local Test Result
+Date: 01-12-2026
+Command: python -m pytest -q
+Result: 24 passed, 0 failed
+Execution time: 195.89 seconds
+Warning: 1 PytestRemovedIn10Warning from anyio
+Database: Successfully initialized
+Environment: Windows, Python 3.14

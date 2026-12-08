@@ -1,0 +1,40 @@
+layer,cipher,size_bytes,overhead_bytes,deterministic,tamper_detected,enc_MBps,dec_MBps
+"LC (convergent, deterministic)",AES-256-CBC fixed IV (original LSDedup),65536,16,yes,no (silent garbage),564.2,1005.8
+"LC (convergent, deterministic)",AES-256-CBC fixed IV (original LSDedup),1048576,16,yes,no (silent garbage),539.1,1001.6
+"LC (convergent, deterministic)",AES-256-CBC fixed IV (original LSDedup),8388608,16,yes,no (silent garbage),524.7,853.0
+"LC (convergent, deterministic)","AES-256-CTR + HMAC, SIV-style (ACE, LSDedup+)",65536,52,yes,yes,400.4,406.2
+"LC (convergent, deterministic)","AES-256-CTR + HMAC, SIV-style (ACE, LSDedup+)",1048576,52,yes,yes,383.9,390.9
+"LC (convergent, deterministic)","AES-256-CTR + HMAC, SIV-style (ACE, LSDedup+)",8388608,52,yes,yes,377.8,401.6
+"LC (convergent, deterministic)",AES-256-SIV (RFC 5297),65536,16,yes,yes,345.2,351.3
+"LC (convergent, deterministic)",AES-256-SIV (RFC 5297),1048576,16,yes,yes,353.6,367.7
+"LC (convergent, deterministic)",AES-256-SIV (RFC 5297),8388608,16,yes,yes,358.0,355.4
+"LC (convergent, deterministic)",AES-256-GCM-SIV (RFC 8452),65536,16,yes,yes,369.4,366.2
+"LC (convergent, deterministic)",AES-256-GCM-SIV (RFC 8452),1048576,16,yes,yes,360.0,370.4
+"LC (convergent, deterministic)",AES-256-GCM-SIV (RFC 8452),8388608,16,yes,yes,365.1,357.5
+"LC (convergent, deterministic)","ChaCha20 + HMAC, SIV-style",65536,48,yes,yes,364.1,545.8
+"LC (convergent, deterministic)","ChaCha20 + HMAC, SIV-style",1048576,48,yes,yes,392.4,564.8
+"LC (convergent, deterministic)","ChaCha20 + HMAC, SIV-style",8388608,48,yes,yes,390.4,594.7
+"LC (convergent, deterministic)",AES-128-CBC fixed IV,65536,16,yes,no (silent garbage),444.5,597.7
+"LC (convergent, deterministic)",AES-128-CBC fixed IV,1048576,16,yes,no (silent garbage),423.0,570.5
+"LC (convergent, deterministic)",AES-128-CBC fixed IV,8388608,16,yes,no (silent garbage),404.5,510.0
+"LC (convergent, deterministic)",Camellia-256-CBC fixed IV,65536,16,yes,no (silent garbage),100.1,112.6
+"LC (convergent, deterministic)",Camellia-256-CBC fixed IV,1048576,16,yes,no (silent garbage),101.0,112.5
+"LC (convergent, deterministic)",Camellia-256-CBC fixed IV,8388608,16,yes,no (silent garbage),98.8,113.6
+"LC (convergent, deterministic)",3DES-CBC fixed IV,65536,8,yes,no (silent garbage),27.1,26.0
+"LC (convergent, deterministic)",3DES-CBC fixed IV,1048576,8,yes,no (silent garbage),24.7,27.0
+"LC (convergent, deterministic)",3DES-CBC fixed IV,8388608,8,yes,no (silent garbage),24.1,25.6
+SC (randomised),"AES-256-GCM (SC layer, original LSDedup)",65536,28,no,yes,6170.1,6843.8
+SC (randomised),"AES-256-GCM (SC layer, original LSDedup)",1048576,28,no,yes,6286.2,5879.2
+SC (randomised),"AES-256-GCM (SC layer, original LSDedup)",8388608,28,no,yes,4696.3,5131.2
+SC (randomised),AES-128-GCM,65536,28,no,yes,6727.2,7374.0
+SC (randomised),AES-128-GCM,1048576,28,no,yes,6194.7,6027.5
+SC (randomised),AES-128-GCM,8388608,28,no,yes,5506.8,5279.7
+SC (randomised),ChaCha20-Poly1305,65536,28,no,yes,2620.8,2660.7
+SC (randomised),ChaCha20-Poly1305,1048576,28,no,yes,3033.9,2842.7
+SC (randomised),ChaCha20-Poly1305,8388608,28,no,yes,2486.5,2496.2
+SC (randomised),AES-256-CBC + HMAC,65536,64,no,yes,565.0,1004.8
+SC (randomised),AES-256-CBC + HMAC,1048576,64,no,yes,505.3,846.2
+SC (randomised),AES-256-CBC + HMAC,8388608,64,no,yes,486.0,810.5
+SC (randomised),AES-256-CBC (no MAC),65536,32,no,no (silent garbage),859.8,2586.4
+SC (randomised),AES-256-CBC (no MAC),1048576,32,no,no (silent garbage),887.2,2455.9
+SC (randomised),AES-256-CBC (no MAC),8388608,32,no,no (silent garbage),835.2,1877.4

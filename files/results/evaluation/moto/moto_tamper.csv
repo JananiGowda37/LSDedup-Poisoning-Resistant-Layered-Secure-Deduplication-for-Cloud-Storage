@@ -1,0 +1,2 @@
+storage,file_size_bytes,tampering,validator_verdict,sc_integrity_verified,validation_ms,result
+Local Moto S3 emulator,1048576,Last byte of LC ciphertext modified,REJECT,True,14.481,PASS

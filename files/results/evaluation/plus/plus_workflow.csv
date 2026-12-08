@@ -1,0 +1,9 @@
+mode,threshold,file_bytes,lcini_upload_ms_mean,lcini_upload_ms_std,validation_ms_mean,bytes_on_disk_right_after_lcini,bytes_on_disk_after_prune
+baseline,3,65536,7.94,0.57,0.0,196624,65552
+plus,3,65536,8.96,2.52,5.31,196660,65588
+baseline,3,262144,10.57,0.29,0.0,786448,262160
+plus,3,262144,9.81,0.12,5.81,786484,262196
+baseline,3,1048576,22.82,0.88,0.0,3145744,1048592
+plus,3,1048576,23.25,1.42,10.25,3145780,1048628
+baseline,3,4194304,69.82,5.6,0.0,12582928,4194320
+plus,3,4194304,76.38,2.88,29.66,12582964,4194356

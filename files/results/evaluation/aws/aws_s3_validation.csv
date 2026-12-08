@@ -1,0 +1,2 @@
+storage,region,file_size_bytes,sc_ciphertext_bytes,lc_ciphertext_bytes,uploaded_bytes,downloaded_bytes,upload_ms,download_ms,validation_ms,validator_verdict,sc_integrity_verified,result
+Real AWS S3,ap-southeast-2,1048576,1048576,1048628,2097204,2097204,5377.998,3322.265,21.915,ACCEPT,True,PASS

@@ -1,0 +1,17 @@
+# Python cache
+__pycache__/
+*.py[cod]
+
+# Database files and generated storage
+files/database/
+files/storage/
+*.db
+*.sqlite3
+
+# Backup files
+*.backup
+
+# Secrets and credentials
+.env
+.env.*
+!.env.example
